@@ -1,0 +1,24 @@
+# STM32CubeIDE build output
+Debug/
+Release/
+*.o
+*.d
+*.su
+*.cyclo
+*.elf
+*.map
+*.list
+*.bin
+*.hex
+
+# Per-user IDE state (keep .project, .cproject, *.ioc, *.ld under version control)
+.metadata/
+.settings/language.settings.xml
+*.launch
+.mxproject.bak
+RemoteSystemsTempFiles/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
