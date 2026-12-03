@@ -89,5 +89,5 @@ Steps 3–7 do not depend on ST-LINK. The application can also be installed the 
 
 ## Demonstration Video
 
-YouTube (unlisted): _link to be added after recording_
+YouTube (unlisted): https://youtube.com/shorts/61VMoGY-6Mc
 
