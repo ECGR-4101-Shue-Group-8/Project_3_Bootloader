@@ -1,4 +1,5 @@
-# STM32CubeIDE build output
+# Build output (CubeIDE: Debug/Release, VS Code CMake: build/)
+build/
 Debug/
 Release/
 *.o
