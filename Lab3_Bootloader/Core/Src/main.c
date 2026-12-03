@@ -87,6 +87,7 @@ static void MX_LPUART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
 static void JumpToApplication(void);
 static void SendStatus(const char *msg);
+static void WaitForTxComplete(void);
 static void Flash_BeginUpload(void);
 static void Flash_AddByte(uint8_t b);
 static void Flash_EndUpload(void);
@@ -162,6 +163,22 @@ static void SendStatus(const char *msg)
       break;   /* PC isn't reading the port - give up rather than hang */
     }
   }
+}
+
+/**
+  * @brief  Wait (up to 100 ms) for the last USB transmit to finish, then give
+  *         the host a moment to read it. CDC_Transmit_FS() only queues data,
+  *         so jumping straight away would shut USB down mid-message.
+  */
+static void WaitForTxComplete(void)
+{
+  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+  uint32_t start = HAL_GetTick();
+
+  while (hcdc != NULL && hcdc->TxState != 0U && (HAL_GetTick() - start) < 100U)
+  {
+  }
+  HAL_Delay(50);
 }
 
 /* ---------------------------------------------------------------------------
@@ -349,6 +366,15 @@ int main(void)
       /* Red LED shows the result of the last upload */
       HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin,
                         (flashResult == FLASH_OK) ? GPIO_PIN_RESET : GPIO_PIN_SET);
+
+      /* Requirement 2: once every byte has been written successfully, hand
+         off control to the new application. On failure, stay in the
+         bootloader so the user can retry the upload. */
+      if (flashResult == FLASH_OK)
+      {
+        WaitForTxComplete();   /* Let the "OK" reply reach the PC before USB shuts down */
+        JumpToApplication();
+      }
     }
 
     /* Requirement 2 is handled by Flash_BeginUpload / Flash_AddByte /

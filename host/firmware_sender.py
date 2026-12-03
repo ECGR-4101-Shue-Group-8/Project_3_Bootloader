@@ -9,6 +9,9 @@ nothing has arrived for 1 second. It then replies with one line:
     OK: wrote <N> bytes at 0x08010000
     ERROR: <reason>
 
+After an OK it immediately jumps to the new application, so the COM port
+disappears. After an ERROR it stays in the bootloader so you can retry.
+
 Usage (from the repository root):
     python host/firmware_sender.py                      # auto-detect port, default .bin
     python host/firmware_sender.py --port COM6
