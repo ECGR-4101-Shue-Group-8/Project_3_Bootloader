@@ -99,6 +99,10 @@ void Error_Handler(void);
 #define LD2_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
+/* LD1 (green user LED) is on PC7 on the NUCLEO-L496ZG-P. The board template
+   doesn't label it, so it's defined here (inside USER CODE so CubeMX keeps it). */
+#define LD1_Pin       GPIO_PIN_7
+#define LD1_GPIO_Port GPIOC
 
 /* USER CODE END Private defines */
 
