@@ -13,13 +13,14 @@ static void MX_GPIO_Init(void);
 
 int main(void)
 {
+  SystemCoreClockUpdate();
   HAL_Init();
   SystemClock_Config();
   MX_GPIO_Init();
 
   while (1)
   {
-    HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
+    HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
     HAL_Delay(BLINK_DELAY_MS);
   }
 }
@@ -27,24 +28,23 @@ int main(void)
 void SystemClock_Config(void)
 {
   /* This minimal application intentionally skips configuring the PLL and
-     simply runs on the MCU's default reset clock (MSI). HAL_Delay() is
-     still timed correctly against whatever clock is actually running, so
-     the blink rate above is accurate regardless. */
+     runs on the MSI clock restored by the bootloader. SystemCoreClockUpdate()
+     before HAL_Init() makes the HAL SysTick timing match the actual clock. */
 }
 
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
 
-  __HAL_RCC_GPIOC_CLK_ENABLE();   /* LD1 is on PC7 (handout had GPIOD, which is wrong for this board) */
+  __HAL_RCC_GPIOB_CLK_ENABLE();
 
-  HAL_GPIO_WritePin(LD1_GPIO_Port, LD1_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
 
-  GPIO_InitStruct.Pin   = LD1_Pin;
+  GPIO_InitStruct.Pin   = LD2_Pin;
   GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull  = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(LD1_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
 }
 
 void Error_Handler(void)

@@ -67,11 +67,10 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     # Add user defined libraries
 )
 
-# Post-build: produce a raw .bin (what the bootloader receives) and a .hex
-# next to the .elf in build/<preset>/
+# Emit the raw firmware binary for the USB uploader.
 add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.bin
-    COMMAND ${CMAKE_OBJCOPY} -O ihex   $<TARGET_FILE:${CMAKE_PROJECT_NAME}> ${CMAKE_PROJECT_NAME}.hex
-    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-    COMMENT "Creating ${CMAKE_PROJECT_NAME}.bin and .hex"
+    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+            $<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>/${CMAKE_PROJECT_NAME}.bin
+    COMMENT "Generating application firmware binary"
+    VERBATIM
 )

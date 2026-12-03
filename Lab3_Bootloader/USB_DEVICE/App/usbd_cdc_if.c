@@ -22,6 +22,7 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
+#include "bootloader.h"
 
 /* USER CODE END INCLUDE */
 
@@ -94,14 +95,7 @@ uint8_t UserRxBufferFS[APP_RX_DATA_SIZE];
 uint8_t UserTxBufferFS[APP_TX_DATA_SIZE];
 
 /* USER CODE BEGIN PRIVATE_VARIABLES */
-/* Ring buffer between CDC_Receive_FS() (USB interrupt, writes rxHead) and
-   CDC_ReadByte() (main loop, writes rxTail). Head/tail are free-running
-   counters; RX_RING_SIZE must be a power of two so the % wraps cleanly. */
-#define RX_RING_SIZE 4096U
-static uint8_t           rxRing[RX_RING_SIZE];
-static volatile uint32_t rxHead   = 0;
-static volatile uint32_t rxTail   = 0;
-static volatile uint8_t  rxPaused = 0;
+
 /* USER CODE END PRIVATE_VARIABLES */
 
 /**
@@ -187,6 +181,8 @@ static int8_t CDC_DeInit_FS(void)
 static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 {
   /* USER CODE BEGIN 5 */
+  /* CDC line coding is informational (USB is not a physical UART). */
+  static uint8_t line_coding[7] = {0x00, 0xC2, 0x01, 0x00, 0, 0, 8};
   switch(cmd)
   {
     case CDC_SEND_ENCAPSULATED_COMMAND:
@@ -227,12 +223,12 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
   /* 6      | bDataBits  |   1   | Number Data bits (5, 6, 7, 8 or 16).          */
   /*******************************************************************************/
     case CDC_SET_LINE_CODING:
-
-    break;
+      if (length >= sizeof(line_coding)) memcpy(line_coding, pbuf, sizeof(line_coding));
+      break;
 
     case CDC_GET_LINE_CODING:
-
-    break;
+      if (length >= sizeof(line_coding)) memcpy(pbuf, line_coding, sizeof(line_coding));
+      break;
 
     case CDC_SET_CONTROL_LINE_STATE:
 
@@ -268,27 +264,10 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 6 */
-  /* Runs in the USB interrupt. Copy the packet into the ring buffer so the
-     main loop can process it at its own pace. */
-  for (uint32_t i = 0; i < *Len; i++)
-  {
-    rxRing[rxHead % RX_RING_SIZE] = Buf[i];
-    rxHead++;
-  }
-
-  /* Only accept the next packet if it is guaranteed to fit. Otherwise leave
-     the endpoint un-armed: the host is NAKed (told to wait) until
-     CDC_ReadByte() has drained enough space and re-arms it. */
-  if (RX_RING_SIZE - (rxHead - rxTail) >= CDC_DATA_FS_MAX_PACKET_SIZE)
-  {
-    USBD_CDC_SetRxBuffer(&hUsbDeviceFS, &Buf[0]);
-    USBD_CDC_ReceivePacket(&hUsbDeviceFS);
-  }
-  else
-  {
-    rxPaused = 1;
-  }
-  return (USBD_OK);
+  Bootloader_Receive(Buf, *Len);
+  USBD_CDC_SetRxBuffer(&hUsbDeviceFS, Buf);
+  USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+  return USBD_OK;
   /* USER CODE END 6 */
 }
 
@@ -308,6 +287,7 @@ uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len)
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 7 */
   USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceFS.pClassData;
+  if (hcdc == NULL) return USBD_FAIL;
   if (hcdc->TxState != 0){
     return USBD_BUSY;
   }
@@ -341,35 +321,6 @@ static int8_t CDC_TransmitCplt_FS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
-
-/**
-  * @brief  Pop one received byte (call from the main loop, not an interrupt).
-  * @param  out: where to store the byte
-  * @retval 1 if a byte was returned, 0 if the buffer is empty
-  */
-uint8_t CDC_ReadByte(uint8_t *out)
-{
-  if (rxHead == rxTail)
-  {
-    return 0;
-  }
-
-  *out = rxRing[rxTail % RX_RING_SIZE];
-  rxTail++;
-
-  /* If reception was paused because the buffer was full, resume it once a
-     whole packet fits again. Mask the USB interrupt while doing so, so
-     CDC_Receive_FS() can't run in the middle. */
-  if (rxPaused && (RX_RING_SIZE - (rxHead - rxTail) >= CDC_DATA_FS_MAX_PACKET_SIZE))
-  {
-    HAL_NVIC_DisableIRQ(OTG_FS_IRQn);
-    rxPaused = 0;
-    USBD_CDC_SetRxBuffer(&hUsbDeviceFS, UserRxBufferFS);
-    USBD_CDC_ReceivePacket(&hUsbDeviceFS);
-    HAL_NVIC_EnableIRQ(OTG_FS_IRQn);
-  }
-  return 1;
-}
 
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */
 
