@@ -25,6 +25,7 @@
 #include "usbd_core.h"
 #include "usbd_cdc_if.h"
 #include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -34,11 +35,20 @@ typedef enum
   BL_IDLE,        /* Waiting for an upload or a button press */
   BL_RECEIVING    /* Firmware bytes are arriving over USB */
 } BootloaderState;
+
+typedef enum
+{
+  FLASH_OK = 0,
+  FLASH_ERR_TOO_LARGE,   /* Image doesn't fit between APP_ADDRESS and APP_END */
+  FLASH_ERR_ERASE,       /* HAL_FLASHEx_Erase() failed */
+  FLASH_ERR_PROGRAM      /* HAL_FLASH_Program() failed or read-back mismatch */
+} FlashResult;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define APP_ADDRESS     0x08010000UL   /* Start of the application image */
+#define APP_END         0x08100000UL   /* End of 1 MB flash (exclusive) */
 #define SRAM_START      0x20000000UL
 #define SRAM_END        0x20040000UL   /* 256 KB SRAM1 (matches linker _estack) */
 
@@ -61,6 +71,13 @@ static BootloaderState blState      = BL_IDLE;
 static uint32_t        bytesReceived = 0;
 static uint32_t        lastRxTick    = 0;
 static char            statusMsg[64];      /* Must outlive the USB transmit */
+
+/* Flash programming state (Requirement 2) */
+static uint32_t    flashWriteAddr;   /* Next double word to program */
+static uint32_t    flashErasedEnd;   /* Everything below this is erased */
+static uint8_t     dwBuffer[8];      /* Incoming bytes waiting to fill a double word */
+static uint32_t    dwCount;          /* How many bytes are in dwBuffer */
+static FlashResult flashResult;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -70,6 +87,9 @@ static void MX_LPUART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
 static void JumpToApplication(void);
 static void SendStatus(const char *msg);
+static void Flash_BeginUpload(void);
+static void Flash_AddByte(uint8_t b);
+static void Flash_EndUpload(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -144,6 +164,116 @@ static void SendStatus(const char *msg)
   }
 }
 
+/* ---------------------------------------------------------------------------
+ * Requirement 2: flash programming
+ *
+ * The STM32L496 has 1 MB of flash split into two 512 KB banks of 2 KB pages.
+ * Flash can only be programmed one aligned 64-bit double word at a time, and
+ * only after the page containing it has been erased (all 0xFF).
+ *
+ * Pages are erased one at a time just before the first write into them,
+ * rather than erasing all 960 KB up front (~10 s). The host is held off by
+ * USB flow control (see CDC_ReadByte) while an erase is in progress.
+ * ------------------------------------------------------------------------- */
+
+/** Erase the single 2 KB page that contains addr. */
+static HAL_StatusTypeDef Flash_ErasePage(uint32_t addr)
+{
+  FLASH_EraseInitTypeDef erase = {0};
+  uint32_t pageError = 0;
+  uint32_t offset = addr - FLASH_BASE;
+
+  erase.TypeErase = FLASH_TYPEERASE_PAGES;
+  erase.NbPages   = 1;
+  if (offset < FLASH_BANK_SIZE)
+  {
+    erase.Banks = FLASH_BANK_1;
+    erase.Page  = offset / FLASH_PAGE_SIZE;
+  }
+  else
+  {
+    erase.Banks = FLASH_BANK_2;
+    erase.Page  = (offset - FLASH_BANK_SIZE) / FLASH_PAGE_SIZE;
+  }
+  return HAL_FLASHEx_Erase(&erase, &pageError);
+}
+
+/** Program the 8 bytes in dwBuffer at flashWriteAddr, erasing first if needed. */
+static void Flash_WriteDoubleWord(void)
+{
+  if (flashResult != FLASH_OK)
+  {
+    return;   /* Already failed - ignore the rest of the image */
+  }
+  if (flashWriteAddr >= APP_END)
+  {
+    flashResult = FLASH_ERR_TOO_LARGE;
+    return;
+  }
+
+  /* Entering a page we haven't erased yet? Erase it first. APP_ADDRESS is
+     page-aligned and we write sequentially, so this happens exactly once at
+     the start of every page. */
+  if (flashWriteAddr >= flashErasedEnd)
+  {
+    if (Flash_ErasePage(flashWriteAddr) != HAL_OK)
+    {
+      flashResult = FLASH_ERR_ERASE;
+      return;
+    }
+    flashErasedEnd += FLASH_PAGE_SIZE;
+  }
+
+  uint64_t data;
+  memcpy(&data, dwBuffer, sizeof(data));   /* Little-endian, same as the .bin */
+
+  if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, flashWriteAddr, data) != HAL_OK ||
+      *(volatile uint64_t *)flashWriteAddr != data)
+  {
+    flashResult = FLASH_ERR_PROGRAM;
+    return;
+  }
+  flashWriteAddr += 8U;
+}
+
+/** Called on the first byte of a new image. */
+static void Flash_BeginUpload(void)
+{
+  flashWriteAddr = APP_ADDRESS;
+  flashErasedEnd = APP_ADDRESS;
+  dwCount        = 0;
+  flashResult    = FLASH_OK;
+
+  HAL_FLASH_Unlock();
+  /* Clear stale error flags (e.g. PGSERR is often set after a debug
+     session) - any set flag makes the next erase/program fail. */
+  __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+}
+
+/** Collect bytes; program a double word every time 8 have arrived. */
+static void Flash_AddByte(uint8_t b)
+{
+  dwBuffer[dwCount++] = b;
+  if (dwCount == sizeof(dwBuffer))
+  {
+    Flash_WriteDoubleWord();
+    dwCount = 0;
+  }
+}
+
+/** Called once the image is complete: flush the last partial double word. */
+static void Flash_EndUpload(void)
+{
+  if (dwCount > 0)
+  {
+    /* Pad with 0xFF (the erased value) so the final write is a full double word. */
+    memset(&dwBuffer[dwCount], 0xFF, sizeof(dwBuffer) - dwCount);
+    Flash_WriteDoubleWord();
+    dwCount = 0;
+  }
+  HAL_FLASH_Lock();
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -178,9 +308,10 @@ int main(void)
         blState       = BL_RECEIVING;
         bytesReceived = 0;
         HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);   /* Blue LED on */
+        Flash_BeginUpload();
       }
 
-      /* Requirement 2 will program rxByte into flash here. */
+      Flash_AddByte(rxByte);
 
       bytesReceived++;
       lastRxTick = HAL_GetTick();
@@ -192,23 +323,48 @@ int main(void)
       blState = BL_IDLE;
       HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);   /* Blue LED off */
 
-      char msg[48];
-      snprintf(msg, sizeof(msg), "Received %lu bytes\r\n", (unsigned long)bytesReceived);
+      Flash_EndUpload();
+
+      char msg[64];
+      switch (flashResult)
+      {
+        case FLASH_OK:
+          snprintf(msg, sizeof(msg), "OK: wrote %lu bytes at 0x%08lX\r\n",
+                   (unsigned long)bytesReceived, (unsigned long)APP_ADDRESS);
+          break;
+        case FLASH_ERR_TOO_LARGE:
+          snprintf(msg, sizeof(msg), "ERROR: image too large (%lu bytes)\r\n",
+                   (unsigned long)bytesReceived);
+          break;
+        case FLASH_ERR_ERASE:
+          snprintf(msg, sizeof(msg), "ERROR: erase failed at 0x%08lX\r\n",
+                   (unsigned long)flashWriteAddr);
+          break;
+        default:
+          snprintf(msg, sizeof(msg), "ERROR: program failed at 0x%08lX\r\n",
+                   (unsigned long)flashWriteAddr);
+          break;
+      }
       SendStatus(msg);
+      /* Red LED shows the result of the last upload */
+      HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin,
+                        (flashResult == FLASH_OK) ? GPIO_PIN_RESET : GPIO_PIN_SET);
     }
 
-    /* TODO (Requirement 2): Once you have erased the application's flash
-       region and accumulated a full aligned double word of incoming bytes,
-       unlock the flash controller and program that double word starting at
-       0x08010000. Repeat until the entire image has been written, then lock
-       the flash controller again. */
+    /* Requirement 2 is handled by Flash_BeginUpload / Flash_AddByte /
+       Flash_EndUpload above: each page is erased just before it is first
+       written, bytes are programmed as aligned double words starting at
+       0x08010000, and the flash controller is locked again at the end. */
 
     /* TODO (Requirement 4): Check whether the User button (B1_Pin on GPIOC)
        is pressed. If it is, relocate the vector table with SCB->VTOR, reset
        the stack pointer using the application's initial MSP value, and
        branch to the application's reset handler at 0x08010000 - this does
        not require a completed firmware transfer first. */
-    if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET)   /* B1 is active-high */
+    /* Ignored mid-upload so we never jump into a half-written image with the
+       flash controller still unlocked. */
+    if (blState == BL_IDLE &&
+        HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET)   /* B1 is active-high */
     {
       JumpToApplication();
     }
