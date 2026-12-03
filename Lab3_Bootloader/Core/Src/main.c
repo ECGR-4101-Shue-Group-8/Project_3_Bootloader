@@ -23,11 +23,17 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "usbd_core.h"
+#include "usbd_cdc_if.h"
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef enum
+{
+  BL_IDLE,        /* Waiting for an upload or a button press */
+  BL_RECEIVING    /* Firmware bytes are arriving over USB */
+} BootloaderState;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -35,6 +41,9 @@
 #define APP_ADDRESS     0x08010000UL   /* Start of the application image */
 #define SRAM_START      0x20000000UL
 #define SRAM_END        0x20040000UL   /* 256 KB SRAM1 (matches linker _estack) */
+
+/* An upload is considered finished once no bytes have arrived for this long. */
+#define RX_IDLE_TIMEOUT_MS  1000U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -47,6 +56,11 @@ UART_HandleTypeDef hlpuart1;
 
 /* USER CODE BEGIN PV */
 extern USBD_HandleTypeDef hUsbDeviceFS;   /* Defined in usb_device.c */
+
+static BootloaderState blState      = BL_IDLE;
+static uint32_t        bytesReceived = 0;
+static uint32_t        lastRxTick    = 0;
+static char            statusMsg[64];      /* Must outlive the USB transmit */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -55,6 +69,7 @@ static void MX_GPIO_Init(void);
 static void MX_LPUART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
 static void JumpToApplication(void);
+static void SendStatus(const char *msg);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -111,6 +126,24 @@ static void JumpToApplication(void)
   while (1) { }   /* Should never get here */
 }
 
+/**
+  * @brief  Send a short text message back to the PC over the USB COM port.
+  *         Retries briefly if a previous transmit is still in progress.
+  */
+static void SendStatus(const char *msg)
+{
+  uint32_t start = HAL_GetTick();
+  int len = snprintf(statusMsg, sizeof(statusMsg), "%s", msg);
+
+  while (CDC_Transmit_FS((uint8_t *)statusMsg, (uint16_t)len) == USBD_BUSY)
+  {
+    if (HAL_GetTick() - start > 100U)
+    {
+      break;   /* PC isn't reading the port - give up rather than hang */
+    }
+  }
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -125,20 +158,44 @@ int main(void)
   MX_USB_DEVICE_Init();   /* Starts USB enumeration - your laptop will show a new
                               virtual COM port once this call returns. */
 
-  /* TODO (Requirement 1): Decide here how the bootloader knows a new firmware
-     image is about to arrive, versus just sitting idle until the user button
-     is pressed (Requirement 4). A timeout window measured from this point,
-     or a flag left behind by the application, are both reasonable options. */
+  /* Requirement 1: The bootloader sits in BL_IDLE until either the User
+     button is pressed (Requirement 4) or bytes arrive on the USB COM port.
+     The first byte received means a new firmware image is arriving, so we
+     switch to BL_RECEIVING. The image is complete once the PC has sent
+     nothing for RX_IDLE_TIMEOUT_MS. This lets you send a raw .bin with any
+     terminal's "send file" feature - no special header or host tool needed. */
 
   while (1)
   {
-    /* TODO (Requirement 1, continued): Incoming USB bytes do not show up here
-       automatically - they arrive in CDC_Receive_FS(), inside
-       USB_DEVICE/App/usbd_cdc_if.c, which CubeMX already generated for you.
-       You will need a way to get bytes from that callback into this loop
-       (for example, a shared buffer and a flag), or do your flash
-       programming directly from within that callback instead. Either way,
-       figure out how you'll recognize when the full image has arrived. */
+    /* Requirement 1, continued: CDC_Receive_FS() (usbd_cdc_if.c) copies each
+       USB packet into a ring buffer; CDC_ReadByte() drains it here. */
+    uint8_t rxByte;
+    while (CDC_ReadByte(&rxByte))
+    {
+      if (blState == BL_IDLE)
+      {
+        /* First byte of a new image */
+        blState       = BL_RECEIVING;
+        bytesReceived = 0;
+        HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);   /* Blue LED on */
+      }
+
+      /* Requirement 2 will program rxByte into flash here. */
+
+      bytesReceived++;
+      lastRxTick = HAL_GetTick();
+    }
+
+    if (blState == BL_RECEIVING && (HAL_GetTick() - lastRxTick) > RX_IDLE_TIMEOUT_MS)
+    {
+      /* No data for a while: the full image has arrived. */
+      blState = BL_IDLE;
+      HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);   /* Blue LED off */
+
+      char msg[48];
+      snprintf(msg, sizeof(msg), "Received %lu bytes\r\n", (unsigned long)bytesReceived);
+      SendStatus(msg);
+    }
 
     /* TODO (Requirement 2): Once you have erased the application's flash
        region and accumulated a full aligned double word of incoming bytes,
