@@ -46,24 +46,48 @@ Project_3_Bootloader/
 
 ## Build and Run
 
-Required: STM32 NUCLEO-L496ZG-P, VS Code with STM32 development tools, Python 3, pyserial, and a stable USER USB connection.
+Required: STM32 NUCLEO-L496ZG-P with both the ST-LINK USB and USER USB ports connected, VS Code with STM32 development tools, STM32CubeProgrammer (`STM32_Programmer_CLI`, installed with the STM32Cube tools — use its full path if it is not on `PATH`), Python 3, and pyserial (`python -m pip install pyserial`).
 
-1. Open and build `Lab3_Bootloader` in VS Code using the Debug preset. Flash it to the board through ST-LINK once.
-2. Open `Lab3_Application`, set `FAST_BLINK` to `0` in `Core/Src/main.c`, and build the project. CMake generates `build/Debug/Lab3_Application.bin`. Do not flash the application through ST-LINK.
-3. With the board powered, connect USER USB. Install pyserial if necessary and identify the USB CDC port:
+1. **Bootloader:** build `Lab3_Bootloader` with the Debug preset, then flash it through ST-LINK. `-e all` erases the whole chip first:
 
    ```powershell
-   python -m pip install pyserial
+   STM32_Programmer_CLI -c port=SWD -e all -d Lab3_Bootloader\build\Debug\Lab3_Bootloader.elf -v -rst
+   ```
+
+2. **Known-good application:** set `FAST_BLINK` to `0` in `Lab3_Application/Core/Src/main.c`, build `Lab3_Application`, and flash it once through ST-LINK. Do **not** use `-e all` here. The `.elf` is linked at `0x08010000`, so the programmer writes it after the bootloader and leaves the bootloader intact. (If you flash the `.bin` instead, add the address: `... Lab3_Application.bin 0x08010000`.)
+
+   ```powershell
+   STM32_Programmer_CLI -c port=SWD -d Lab3_Application\build\Debug\Lab3_Application.elf -v -rst
+   ```
+
+3. **Before state:** after the reset the bootloader waits. Press the blue USER button. The blue LED (LD2) blinks at 1 Hz.
+4. **Find the bootloader's COM port:** press RESET to return to the bootloader, then list ports. The bootloader is the `USB Serial Device` with `VID:PID=0483:5740`, not the ST-LINK Virtual COM Port.
+
+   ```powershell
    python -m serial.tools.list_ports -v
    ```
 
-4. From the `Lab3_Application` directory, transmit the binary using the CDC port (replace `COM4` with the actual port):
+5. **Update over USB:** set `FAST_BLINK` to `1` and rebuild the application. With the board in the bootloader (press RESET), run this from the `Lab3_Application` directory, replacing `COM6` with your port:
 
    ```powershell
-   python .\firmware_sender.py COM4 .\build\Debug\Lab3_Application.bin
+   python .\firmware_sender.py COM6 .\build\Debug\Lab3_Application.bin
    ```
 
-5. After the sender reports completion, press the blue USER button. The expected result is a 1 Hz blue LED blink.
-6. Set `FAST_BLINK` to `1` and rebuild the application. Reset the board to return to the bootloader, repeat the Python upload, and press USER. The expected result is a 5 Hz blink without another ST-LINK programming operation.
-7. Reset the board and press USER without sending another binary to verify that the previously installed application can be launched independently.
+   Expected output (the erase pause is about 10 s, with the blue LED on):
+
+   ```text
+   Opening COM6; image size 10096 bytes
+   Erasing all 480 application flash pages...
+   Programmed 10096/10096 bytes (100.0%)
+   Upload complete. Press the board's blue USER button to launch the application.
+   ```
+
+6. **After state:** press USER. The LED now blinks at 5 Hz. The bootloader overwrote the application over USB, with no ST-LINK programming.
+7. Press RESET, then USER, without sending a new binary. The installed fast-blink application launches again.
+
+Steps 3–7 do not depend on ST-LINK. The application can also be installed the first time purely over USB by skipping step 2 and sending the `FAST_BLINK 0` build with the Python script.
+
+## Demonstration Video
+
+YouTube (unlisted): _link to be added after recording_
 
