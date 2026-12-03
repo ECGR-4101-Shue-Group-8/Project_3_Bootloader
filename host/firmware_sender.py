@@ -1,10 +1,14 @@
 """
 firmware_sender.py - send an application .bin to the Lab 3 USB bootloader.
 
-The bootloader (Lab3_Bootloader) shows up as a USB CDC virtual COM port. It
-treats the first byte it receives as the start of a new image, programs every
-byte into flash starting at 0x08010000, and considers the image complete once
-nothing has arrived for 1 second. It then replies with one line:
+The bootloader (Lab3_Bootloader) shows up as a USB CDC virtual COM port.
+Protocol:
+
+    [image size: 4 bytes, uint32 little-endian] [image bytes ...]
+
+The size tells the bootloader where the image ends, and lets it erase exactly
+the flash pages the image needs before programming anything at 0x08010000.
+Once the last byte is written it replies with one line:
 
     OK: wrote <N> bytes at 0x08010000
     ERROR: <reason>
@@ -40,9 +44,12 @@ SRAM_END = 0x20040000
 BOOTLOADER_VID = 0x0483
 BOOTLOADER_PID = 0x5740
 
-# The bootloader decides the image is finished after 1 s of silence, then
-# replies. Wait a bit longer than that for its answer.
+# The bootloader replies as soon as the last byte is programmed; allow a few
+# seconds. Erasing happens right after the size header (~22 ms per 2 KB page,
+# up to ~11 s for a full 960 KB image) while USB flow control makes our
+# writes wait - so the write timeout must cover the worst-case erase.
 REPLY_TIMEOUT_S = 5.0
+WRITE_TIMEOUT_S = 30.0
 CHUNK_SIZE = 1024
 
 DEFAULT_BIN = (Path(__file__).resolve().parent.parent
@@ -81,9 +88,13 @@ def check_image(data):
 def send_firmware(port, data):
     """Send the image and return the bootloader's reply line."""
     with serial.Serial(port, baudrate=115200, timeout=REPLY_TIMEOUT_S,
-                       write_timeout=10) as ser:
+                       write_timeout=WRITE_TIMEOUT_S) as ser:
         print(f"Connected to {ser.name}")
         ser.reset_input_buffer()   # discard anything left over
+
+        # Start signal + end marker: the image size, so the bootloader knows
+        # how many pages to erase and when the last byte has arrived.
+        ser.write(struct.pack("<I", len(data)))
 
         sent = 0
         start = time.time()

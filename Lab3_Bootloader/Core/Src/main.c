@@ -33,26 +33,30 @@
 typedef enum
 {
   BL_IDLE,        /* Waiting for an upload or a button press */
-  BL_RECEIVING    /* Firmware bytes are arriving over USB */
+  BL_RECEIVING    /* An upload (size header + image) is in progress */
 } BootloaderState;
 
 typedef enum
 {
-  FLASH_OK = 0,
-  FLASH_ERR_TOO_LARGE,   /* Image doesn't fit between APP_ADDRESS and APP_END */
-  FLASH_ERR_ERASE,       /* HAL_FLASHEx_Erase() failed */
-  FLASH_ERR_PROGRAM      /* HAL_FLASH_Program() failed or read-back mismatch */
-} FlashResult;
+  UPLOAD_OK = 0,
+  UPLOAD_ERR_BAD_SIZE,     /* Size header is 0 or larger than the app region */
+  UPLOAD_ERR_TIMEOUT,      /* Host stopped sending before the full image arrived */
+  UPLOAD_ERR_ERASE,        /* HAL_FLASHEx_Erase() failed */
+  UPLOAD_ERR_PROGRAM       /* HAL_FLASH_Program() failed or read-back mismatch */
+} UploadResult;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define APP_ADDRESS     0x08010000UL   /* Start of the application image */
 #define APP_END         0x08100000UL   /* End of 1 MB flash (exclusive) */
+#define APP_MAX_SIZE    (APP_END - APP_ADDRESS)   /* 960 KB */
 #define SRAM_START      0x20000000UL
 #define SRAM_END        0x20040000UL   /* 256 KB SRAM1 (matches linker _estack) */
 
-/* An upload is considered finished once no bytes have arrived for this long. */
+#define SIZE_HEADER_LEN 4U             /* Image size, uint32 little-endian */
+
+/* If the host goes quiet for this long mid-upload, the transfer has failed. */
 #define RX_IDLE_TIMEOUT_MS  1000U
 /* USER CODE END PD */
 
@@ -68,16 +72,22 @@ UART_HandleTypeDef hlpuart1;
 extern USBD_HandleTypeDef hUsbDeviceFS;   /* Defined in usb_device.c */
 
 static BootloaderState blState      = BL_IDLE;
-static uint32_t        bytesReceived = 0;
 static uint32_t        lastRxTick    = 0;
 static char            statusMsg[64];      /* Must outlive the USB transmit */
 
+/* Upload state (Requirement 1) */
+static uint8_t      sizeHeader[SIZE_HEADER_LEN];
+static uint32_t     headerCount;     /* Header bytes received so far */
+static uint32_t     imageSize;       /* Decoded from the header */
+static uint32_t     bytesReceived;   /* Image bytes received so far */
+static UploadResult uploadResult;
+
 /* Flash programming state (Requirement 2) */
-static uint32_t    flashWriteAddr;   /* Next double word to program */
-static uint32_t    flashErasedEnd;   /* Everything below this is erased */
-static uint8_t     dwBuffer[8];      /* Incoming bytes waiting to fill a double word */
-static uint32_t    dwCount;          /* How many bytes are in dwBuffer */
-static FlashResult flashResult;
+static uint32_t flashWriteAddr;      /* Next double word to program */
+static uint32_t flashErrorAddr;      /* Where an erase/program failed */
+static uint8_t  flashUnlocked;
+static uint8_t  dwBuffer[8];         /* Incoming bytes waiting to fill a double word */
+static uint32_t dwCount;             /* How many bytes are in dwBuffer */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -88,9 +98,12 @@ static void MX_LPUART1_UART_Init(void);
 static void JumpToApplication(void);
 static void SendStatus(const char *msg);
 static void WaitForTxComplete(void);
-static void Flash_BeginUpload(void);
+static UploadResult Flash_BeginUpload(uint32_t size);
 static void Flash_AddByte(uint8_t b);
 static void Flash_EndUpload(void);
+static void Upload_Start(void);
+static void Upload_HandleByte(uint8_t b);
+static void Upload_Finish(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -188,9 +201,11 @@ static void WaitForTxComplete(void)
  * Flash can only be programmed one aligned 64-bit double word at a time, and
  * only after the page containing it has been erased (all 0xFF).
  *
- * Pages are erased one at a time just before the first write into them,
- * rather than erasing all 960 KB up front (~10 s). The host is held off by
- * USB flow control (see CDC_ReadByte) while an erase is in progress.
+ * Because the host sends the image size first, we know exactly how many
+ * pages the new image spans: ceil(size / 2 KB). Those pages - and only
+ * those - are erased before anything is programmed. While the erase runs
+ * (~22 ms per page) the host is held off by USB flow control (see
+ * CDC_ReadByte), so no data is lost.
  * ------------------------------------------------------------------------- */
 
 /** Erase the single 2 KB page that contains addr. */
@@ -215,30 +230,21 @@ static HAL_StatusTypeDef Flash_ErasePage(uint32_t addr)
   return HAL_FLASHEx_Erase(&erase, &pageError);
 }
 
-/** Program the 8 bytes in dwBuffer at flashWriteAddr, erasing first if needed. */
+/** Program the 8 bytes in dwBuffer at flashWriteAddr (page already erased). */
 static void Flash_WriteDoubleWord(void)
 {
-  if (flashResult != FLASH_OK)
+  if (uploadResult != UPLOAD_OK)
   {
     return;   /* Already failed - ignore the rest of the image */
   }
-  if (flashWriteAddr >= APP_END)
-  {
-    flashResult = FLASH_ERR_TOO_LARGE;
-    return;
-  }
 
-  /* Entering a page we haven't erased yet? Erase it first. APP_ADDRESS is
-     page-aligned and we write sequentially, so this happens exactly once at
-     the start of every page. */
-  if (flashWriteAddr >= flashErasedEnd)
+  /* Never program outside the application region. (Can't happen when the
+     size header was validated, but flash writes deserve a second check.) */
+  if (flashWriteAddr < APP_ADDRESS || flashWriteAddr >= APP_END)
   {
-    if (Flash_ErasePage(flashWriteAddr) != HAL_OK)
-    {
-      flashResult = FLASH_ERR_ERASE;
-      return;
-    }
-    flashErasedEnd += FLASH_PAGE_SIZE;
+    flashErrorAddr = flashWriteAddr;
+    uploadResult   = UPLOAD_ERR_PROGRAM;
+    return;
   }
 
   uint64_t data;
@@ -247,24 +253,42 @@ static void Flash_WriteDoubleWord(void)
   if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, flashWriteAddr, data) != HAL_OK ||
       *(volatile uint64_t *)flashWriteAddr != data)
   {
-    flashResult = FLASH_ERR_PROGRAM;
+    flashErrorAddr = flashWriteAddr;
+    uploadResult   = UPLOAD_ERR_PROGRAM;
     return;
   }
   flashWriteAddr += 8U;
 }
 
-/** Called on the first byte of a new image. */
-static void Flash_BeginUpload(void)
+/**
+  * @brief  Unlock flash and erase exactly the pages a `size`-byte image needs.
+  *         Called once the size header has been received and validated.
+  */
+static UploadResult Flash_BeginUpload(uint32_t size)
 {
+  uint32_t numPages = (size + FLASH_PAGE_SIZE - 1U) / FLASH_PAGE_SIZE;   /* round up */
+
   flashWriteAddr = APP_ADDRESS;
-  flashErasedEnd = APP_ADDRESS;
   dwCount        = 0;
-  flashResult    = FLASH_OK;
 
   HAL_FLASH_Unlock();
+  flashUnlocked = 1;
   /* Clear stale error flags (e.g. PGSERR is often set after a debug
      session) - any set flag makes the next erase/program fail. */
   __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+
+  /* Erase page by page: the region can straddle the bank 1 / bank 2
+     boundary at 0x08080000, and one HAL erase call only covers one bank. */
+  for (uint32_t i = 0; i < numPages; i++)
+  {
+    uint32_t pageAddr = APP_ADDRESS + i * FLASH_PAGE_SIZE;
+    if (Flash_ErasePage(pageAddr) != HAL_OK)
+    {
+      flashErrorAddr = pageAddr;
+      return UPLOAD_ERR_ERASE;
+    }
+  }
+  return UPLOAD_OK;
 }
 
 /** Collect bytes; program a double word every time 8 have arrived. */
@@ -278,17 +302,145 @@ static void Flash_AddByte(uint8_t b)
   }
 }
 
-/** Called once the image is complete: flush the last partial double word. */
+/** Flush the last partial double word (if the upload succeeded) and lock flash. */
 static void Flash_EndUpload(void)
 {
-  if (dwCount > 0)
+  if (uploadResult == UPLOAD_OK && dwCount > 0)
   {
     /* Pad with 0xFF (the erased value) so the final write is a full double word. */
     memset(&dwBuffer[dwCount], 0xFF, sizeof(dwBuffer) - dwCount);
     Flash_WriteDoubleWord();
-    dwCount = 0;
   }
-  HAL_FLASH_Lock();
+  dwCount = 0;
+
+  if (flashUnlocked)
+  {
+    HAL_FLASH_Lock();
+    flashUnlocked = 0;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Requirement 1: upload protocol
+ *
+ *   [4-byte image size, little-endian] [image bytes ...]
+ *
+ * The first byte to arrive while idle starts an upload. The size header
+ * tells us where the image ends (no guessing, no fixed size), and lets us
+ * reject an image that doesn't fit before touching flash. The idle timeout
+ * only catches a host that stops sending part-way.
+ * ------------------------------------------------------------------------- */
+
+static void Upload_Start(void)
+{
+  blState       = BL_RECEIVING;
+  headerCount   = 0;
+  imageSize     = 0;
+  bytesReceived = 0;
+  uploadResult  = UPLOAD_OK;
+  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);    /* Blue LED on */
+  HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);  /* Clear old error */
+}
+
+static void Upload_HandleByte(uint8_t b)
+{
+  /* 1) Collect the size header. */
+  if (headerCount < SIZE_HEADER_LEN)
+  {
+    sizeHeader[headerCount++] = b;
+    if (headerCount == SIZE_HEADER_LEN)
+    {
+      imageSize = (uint32_t)sizeHeader[0]         | ((uint32_t)sizeHeader[1] << 8) |
+                  ((uint32_t)sizeHeader[2] << 16) | ((uint32_t)sizeHeader[3] << 24);
+
+      if (imageSize == 0U || imageSize > APP_MAX_SIZE)
+      {
+        uploadResult = UPLOAD_ERR_BAD_SIZE;   /* Flash is never touched */
+      }
+      else
+      {
+        uploadResult = Flash_BeginUpload(imageSize);   /* Erase before programming */
+      }
+      lastRxTick = HAL_GetTick();   /* Erasing can take a while - don't time out */
+    }
+    return;
+  }
+
+  /* 2) Image bytes. After an error, keep draining until the host stops
+        sending; Upload_Finish() then reports the error. */
+  if (uploadResult != UPLOAD_OK)
+  {
+    return;
+  }
+
+  Flash_AddByte(b);
+  bytesReceived++;
+
+  if (bytesReceived == imageSize)
+  {
+    Upload_Finish();   /* Every byte is here - done, no need to wait */
+  }
+}
+
+/** Called when the image is complete, or when the host times out. */
+static void Upload_Finish(void)
+{
+  if (uploadResult == UPLOAD_OK &&
+      (headerCount < SIZE_HEADER_LEN || bytesReceived < imageSize))
+  {
+    uploadResult = UPLOAD_ERR_TIMEOUT;
+  }
+
+  Flash_EndUpload();   /* Writes the padded last double word, locks flash */
+
+  blState = BL_IDLE;
+  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);   /* Blue LED off */
+
+  char msg[64];
+  switch (uploadResult)
+  {
+    case UPLOAD_OK:
+      snprintf(msg, sizeof(msg), "OK: wrote %lu bytes at 0x%08lX\r\n",
+               (unsigned long)imageSize, (unsigned long)APP_ADDRESS);
+      break;
+    case UPLOAD_ERR_BAD_SIZE:
+      snprintf(msg, sizeof(msg), "ERROR: bad image size %lu (max %lu)\r\n",
+               (unsigned long)imageSize, (unsigned long)APP_MAX_SIZE);
+      break;
+    case UPLOAD_ERR_TIMEOUT:
+      if (headerCount < SIZE_HEADER_LEN)
+      {
+        snprintf(msg, sizeof(msg), "ERROR: timed out in size header\r\n");
+      }
+      else
+      {
+        snprintf(msg, sizeof(msg), "ERROR: timed out after %lu of %lu bytes\r\n",
+                 (unsigned long)bytesReceived, (unsigned long)imageSize);
+      }
+      break;
+    case UPLOAD_ERR_ERASE:
+      snprintf(msg, sizeof(msg), "ERROR: erase failed at 0x%08lX\r\n",
+               (unsigned long)flashErrorAddr);
+      break;
+    default:
+      snprintf(msg, sizeof(msg), "ERROR: program failed at 0x%08lX\r\n",
+               (unsigned long)flashErrorAddr);
+      break;
+  }
+  SendStatus(msg);
+
+  /* Requirement 2: once every byte has been written successfully, hand off
+     control to the new application. On failure, light the red LED and stay
+     in the bootloader so the user can retry. */
+  if (uploadResult == UPLOAD_OK)
+  {
+    WaitForTxComplete();   /* Let the "OK" reply reach the PC before USB shuts down */
+    JumpToApplication();
+  }
+  else
+  {
+    HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);   /* Red LED on */
+  }
 }
 
 /* USER CODE END 0 */
@@ -306,11 +458,9 @@ int main(void)
                               virtual COM port once this call returns. */
 
   /* Requirement 1: The bootloader sits in BL_IDLE until either the User
-     button is pressed (Requirement 4) or bytes arrive on the USB COM port.
-     The first byte received means a new firmware image is arriving, so we
-     switch to BL_RECEIVING. The image is complete once the PC has sent
-     nothing for RX_IDLE_TIMEOUT_MS. This lets you send a raw .bin with any
-     terminal's "send file" feature - no special header or host tool needed. */
+     button is pressed (Requirement 4 - launch the installed app) or bytes
+     arrive on the USB COM port (a new image is coming). An upload is a
+     4-byte size header followed by the image; see Upload_HandleByte(). */
 
   while (1)
   {
@@ -321,65 +471,21 @@ int main(void)
     {
       if (blState == BL_IDLE)
       {
-        /* First byte of a new image */
-        blState       = BL_RECEIVING;
-        bytesReceived = 0;
-        HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_SET);   /* Blue LED on */
-        Flash_BeginUpload();
+        Upload_Start();   /* First byte of a new upload */
       }
-
-      Flash_AddByte(rxByte);
-
-      bytesReceived++;
       lastRxTick = HAL_GetTick();
+      Upload_HandleByte(rxByte);   /* Jumps to the app once the image is complete */
     }
 
+    /* The host went quiet before sending everything it promised. */
     if (blState == BL_RECEIVING && (HAL_GetTick() - lastRxTick) > RX_IDLE_TIMEOUT_MS)
     {
-      /* No data for a while: the full image has arrived. */
-      blState = BL_IDLE;
-      HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);   /* Blue LED off */
-
-      Flash_EndUpload();
-
-      char msg[64];
-      switch (flashResult)
-      {
-        case FLASH_OK:
-          snprintf(msg, sizeof(msg), "OK: wrote %lu bytes at 0x%08lX\r\n",
-                   (unsigned long)bytesReceived, (unsigned long)APP_ADDRESS);
-          break;
-        case FLASH_ERR_TOO_LARGE:
-          snprintf(msg, sizeof(msg), "ERROR: image too large (%lu bytes)\r\n",
-                   (unsigned long)bytesReceived);
-          break;
-        case FLASH_ERR_ERASE:
-          snprintf(msg, sizeof(msg), "ERROR: erase failed at 0x%08lX\r\n",
-                   (unsigned long)flashWriteAddr);
-          break;
-        default:
-          snprintf(msg, sizeof(msg), "ERROR: program failed at 0x%08lX\r\n",
-                   (unsigned long)flashWriteAddr);
-          break;
-      }
-      SendStatus(msg);
-      /* Red LED shows the result of the last upload */
-      HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin,
-                        (flashResult == FLASH_OK) ? GPIO_PIN_RESET : GPIO_PIN_SET);
-
-      /* Requirement 2: once every byte has been written successfully, hand
-         off control to the new application. On failure, stay in the
-         bootloader so the user can retry the upload. */
-      if (flashResult == FLASH_OK)
-      {
-        WaitForTxComplete();   /* Let the "OK" reply reach the PC before USB shuts down */
-        JumpToApplication();
-      }
+      Upload_Finish();
     }
 
     /* Requirement 2 is handled by Flash_BeginUpload / Flash_AddByte /
-       Flash_EndUpload above: each page is erased just before it is first
-       written, bytes are programmed as aligned double words starting at
+       Flash_EndUpload above: exactly ceil(size / 2 KB) pages are erased up
+       front, bytes are programmed as aligned double words starting at
        0x08010000, and the flash controller is locked again at the end. */
 
     /* TODO (Requirement 4): Check whether the User button (B1_Pin on GPIOC)
